@@ -24,6 +24,7 @@ import app.relay.data.ReleaseClient
 import app.relay.data.RepoApiException
 import app.relay.data.apkFlavor
 import app.relay.data.recommendedApk
+import app.relay.data.exactSearchRef
 import app.relay.data.ObtainiumImporter
 import app.relay.data.Repo
 import app.relay.data.RepoRef
@@ -206,7 +207,7 @@ class MainActivity : ComponentActivity() {
         }
         state = state.copy(results = emptyList(), searching = true, searchError = null)
         searchJob = lifecycleScope.launch {
-            val explicit = client.parseRepoUrl(query)
+            val explicit = client.exactSearchRef(query)
             if (explicit != null) {
                 if (explicit.source !in sources) {
                     state = state.copy(searching = false, searchError = "Це джерело вимкнене у налаштуваннях.")
