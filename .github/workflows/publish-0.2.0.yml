@@ -1,0 +1,42 @@
+name: Publish Relay 0.2.0
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/publish-0.2.0.yml]
+permissions:
+  actions: read
+  contents: write
+concurrency: relay-v0-2-0
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      APK: Relay-0.2.0-debug.apk
+      BUILD_COMMIT: 0097da50e177063c19e22b08571adff332118b6e
+    steps:
+      - name: Verify tested build
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49409322106" --jq '.conclusion + " " + .head_sha' |
+            grep -Fx "success $BUILD_COMMIT"
+      - uses: actions/download-artifact@v4
+        with:
+          name: Relay-Android-debug
+          run-id: '49409322106'
+          github-token: ${{ github.token }}
+          path: dist
+      - name: Publish the same signed APK in GitHub Releases
+        shell: bash
+        run: |
+          cd dist
+          sha256sum -c "$APK.sha256"
+          if ! gh release view v0.2.0 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create v0.2.0 --repo "$GITHUB_REPOSITORY" --target "$BUILD_COMMIT" \
+              --latest --title "Relay 0.2.0 · тестова збірка" \
+              --notes "Тестова debug-збірка для Android 8+. Це той самий APK, що в Actions. Регулярна публікація в GitHub Releases потрібна, щоб менеджери застосунків бачили APK без перемикача передрелізів. Для оновлення Android вимагає однаковий підпис." \
+              "$APK" "$APK.sha256"
+          fi
+          gh release view v0.2.0 --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,assets \
+            --jq '. as $r | select(($r.isDraft or $r.isPrerelease) | not) | $r.assets[].name' |
+            grep -Fx "$APK"
