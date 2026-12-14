@@ -23,6 +23,7 @@ import app.relay.data.RepoApiException
 import app.relay.data.Repo
 import app.relay.data.RepoRef
 import app.relay.data.Source
+import app.relay.data.normalizeAuthorOverride
 import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
@@ -38,6 +39,8 @@ internal data class Tracked(
 
 internal fun repoKey(ref: RepoRef): String =
     if (ref.source == Source.GITHUB) ref.webUrl.lowercase(java.util.Locale.ROOT) else ref.webUrl
+
+internal fun authorPreferenceKey(ref: RepoRef): String = "author:" + repoKey(ref)
 
 internal class RelayStore(context: Context) {
     val prefs = context.getSharedPreferences("relay", Context.MODE_PRIVATE)
@@ -56,6 +59,16 @@ internal class RelayStore(context: Context) {
     }.getOrDefault(emptyList())
 
     fun find(ref: RepoRef): Tracked? = list().firstOrNull { repoKey(it.repo.ref) == repoKey(ref) }
+
+    fun authorOverride(ref: RepoRef): String? = prefs.getString(authorPreferenceKey(ref), null)
+
+    fun saveAuthorOverride(ref: RepoRef, value: String?) {
+        val key = authorPreferenceKey(ref)
+        val normalized = normalizeAuthorOverride(value)
+        prefs.edit().apply {
+            if (normalized == null) remove(key) else putString(key, normalized)
+        }.apply()
+    }
 
     private fun set(list: List<Tracked>) {
         val a = JSONArray()

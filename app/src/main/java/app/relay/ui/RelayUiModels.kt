@@ -6,7 +6,7 @@ import app.relay.data.Repo
 import app.relay.data.Source
 
 enum class RelayThemeMode { SYSTEM, LIGHT, DARK }
-enum class RelayAccent { VIOLET, MOSS, CORAL, BLUE }
+enum class RelayAccent { VIOLET, MOSS, CORAL, BLUE, TEAL, AMBER, ROSE, SLATE }
 enum class RelayIconStyle { TONAL, OUTLINE }
 
 data class TrackedRepoUi(
@@ -18,6 +18,7 @@ data class TrackedRepoUi(
     val error: String? = null,
     val checking: Boolean = false,
     val checked: Boolean = false,
+    val authorOverride: String? = null,
 )
 
 data class RepoDetailUi(
@@ -28,6 +29,7 @@ data class RepoDetailUi(
     val tracked: Boolean = false,
     val installedVersion: String? = null,
     val recommended: ApkAsset? = null,
+    val authorOverride: String? = null,
 )
 
 data class RelayUiState(
@@ -68,4 +70,5 @@ class RelayActions(
     val onOnlyWifi: (Boolean) -> Unit = {},
     val onOpenSource: (Repo) -> Unit = {},
     val onImport: () -> Unit = {},
+    val onSaveAuthor: (Repo, String?) -> Unit = { _, _ -> },
 )

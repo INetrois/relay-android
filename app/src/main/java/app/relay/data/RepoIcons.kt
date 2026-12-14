@@ -20,7 +20,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -135,8 +137,8 @@ internal object RepoIcons {
     }
     private val missing = LruCache<String, Long>(160)
     private val archiveWrites = Mutex()
-    private val changes = MutableStateFlow(0L)
-    val archiveRevision = changes.asStateFlow()
+    private val changes = ArchiveIconUpdates()
+    fun archiveChanges(ref: RepoRef): Flow<Long> = changes.observe(archiveKey(ref))
 
     /** A local fallback from the already-validated APK; never affects installation success. */
     @Suppress("DEPRECATION")
@@ -172,7 +174,7 @@ internal object RepoIcons {
                         if (!saved || tmp.length() !in 1L..MAX_BYTES.toLong()) return@withLock
                         Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
                         positive.put(archiveKey(ref), bitmap)
-                        changes.update { it + 1 }
+                        changes.changed(archiveKey(ref))
                         dir.listFiles()?.asSequence()?.filter { CACHED_ICON_NAME.matches(it.name) }
                             ?.sortedByDescending { it.lastModified() }?.drop(60)?.forEach { it.delete() }
                     } finally {
@@ -313,6 +315,37 @@ internal object RepoIcons {
         var factor = 1
         while (maxOf(info.outWidth, info.outHeight) / factor > ICON_SIDE * 2) factor *= 2
         val opts = BitmapFactory.Options().also { it.inSampleSize = factor; it.inPreferredConfig = Bitmap.Config.ARGB_8888 }
-        return BitmapFactory.decodeByteArray(data, 0, data.size, opts)
+        val bitmap = BitmapFactory.decodeByteArray(data, 0, data.size, opts) ?: return null
+        val longest = maxOf(bitmap.width, bitmap.height)
+        // Keep a crisp detail image without retaining up to 512×512 for each search result.
+        val displaySide = 288
+        if (longest <= displaySide) return bitmap
+        val fit = Bitmap.createScaledBitmap(bitmap,
+            (bitmap.width * displaySide / longest).coerceAtLeast(1),
+            (bitmap.height * displaySide / longest).coerceAtLeast(1), true)
+        if (fit !== bitmap) bitmap.recycle()
+        return fit
+    }
+}
+
+
+/** Coalesce icon updates per repo so unrelated visible rows don't restart loading. */
+internal class ArchiveIconUpdates(private val maxKeys: Int = 96) {
+    private val revisions = MutableStateFlow<Map<String, Long>>(emptyMap())
+    private val sequence = java.util.concurrent.atomic.AtomicLong()
+    init { require(maxKeys > 0) }
+
+    fun observe(key: String): Flow<Long> = revisions.map { it[key] ?: 0L }.distinctUntilChanged()
+
+    fun changed(key: String) {
+        val revision = sequence.incrementAndGet()
+        revisions.update { previous ->
+            if ((previous[key] ?: 0L) >= revision) previous
+            else LinkedHashMap(previous).apply {
+                remove(key)
+                this[key] = revision
+                while (size > maxKeys) remove(keys.first())
+            }
+        }
     }
 }

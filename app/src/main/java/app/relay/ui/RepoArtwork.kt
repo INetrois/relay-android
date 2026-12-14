@@ -30,7 +30,8 @@ import app.relay.data.RepoIcons
 @Composable
 fun RepoArtwork(repo: Repo, modifier: Modifier = Modifier, packageName: String? = null) {
     val context = LocalContext.current.applicationContext
-    val revision by RepoIcons.archiveRevision.collectAsState()
+    val iconUpdates = remember(repo.ref) { RepoIcons.archiveChanges(repo.ref) }
+    val revision by iconUpdates.collectAsState(initial = 0L)
     val bitmap by key(repo.ref, packageName, context) {
         produceState<Bitmap?>(null, revision) { value = RepoIcons.load(context, repo.ref, packageName) }
     }

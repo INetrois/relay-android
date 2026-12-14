@@ -149,6 +149,7 @@ class MainActivity : ComponentActivity() {
                 state = state.copy(onlyWifi = it)
                 scheduleRelay(this, state.autoCheck, it)
             },
+            onSaveAuthor = ::saveAuthor,
             onOpenSource = { repo ->
                 try { startActivity(Intent(Intent.ACTION_VIEW, repo.ref.webUrl.toUri())) }
                 catch (_: Exception) { say("Немає браузера, щоб відкрити джерело.") }
@@ -189,6 +190,15 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun say(text: String) { state = state.copy(message = text) }
+
+    private fun saveAuthor(repo: Repo, value: String?) {
+        try {
+            store.saveAuthorOverride(repo.ref, value)
+            refreshRows()
+        } catch (e: IllegalArgumentException) {
+            say(format(e))
+        }
+    }
 
     private fun search() {
         searchJob?.cancel()
@@ -275,6 +285,7 @@ class MainActivity : ComponentActivity() {
                 updateAvailable = pkg != null && status?.release?.let { isNewVersion(row.installedTag ?: pkg.versionName, it.tag) } == true,
                 packageName = row.packageName, error = status?.error,
                 checking = key == activeCheck || key in pendingChecks, checked = status != null,
+                authorOverride = store.authorOverride(row.repo.ref),
             )
         }
         val detail = state.detail?.let { detail ->
@@ -287,6 +298,7 @@ class MainActivity : ComponentActivity() {
                 tracked = current != null, installedVersion = current?.installedVersion,
                 release = status?.release, error = status?.error,
                 busy = key == activeCheck || key in pendingChecks,
+                authorOverride = store.authorOverride(detail.repo.ref),
                 recommended = recommendedApk(assets, Build.SUPPORTED_ABIS.toList(), tracked?.installedFlavor,
                     installedFlavorUnknown = tracked?.packageName != null && tracked.installedFlavor == null),
             )

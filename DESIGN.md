@@ -21,3 +21,9 @@ Use [TikTok You's settings](https://ttyou.app/kb/settings/) as a reference for g
 - For a first install, favor the upstream APK. For later installs, prefer the chosen flavor when known. Never treat different signers as interchangeable.
 
 Review reference: [Anti Slop](https://github.com/miqdadbadjuber/anti-slop). Apply the checks to interface and copy; do not add decorative controls, fake progress, or new permissions just to make the screen look full.
+
+## Автор і нові палітри
+
+Поле **Автор** згорнуте за замовчуванням і необов’язкове. Його значення локальне; власник джерела не видається за автора програми. Встановлення, пошук і відстеження не залежать від заповнення цього поля.
+
+Нові палітри змінюють семантичні кольори теми, а не вигляд окремих програм. Групи, значки та короткі переходи мають підказувати, де змінюється стан. Поява іконки оновлює лише її картку.

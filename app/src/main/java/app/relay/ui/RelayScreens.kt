@@ -1,9 +1,17 @@
 package app.relay.ui
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -14,13 +22,21 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.relay.data.ApkAsset
@@ -46,9 +62,17 @@ internal fun Library(modifier: Modifier, s: RelayUiState, a: RelayActions, add: 
                         Row(Modifier.heightIn(min = 67.dp).padding(start = 16.dp,end = 10.dp), verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(11.dp)) {
                             RelayGlyph(Glyph.UPDATE, color=c.primary, size = 23)
-                            Text(if(s.checking) "Перевіряємо релізи…" else if(pending>0) "Оновлень: "+pending else "Оновлення",
-                                modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-                            TextButton(a.onRefresh, enabled = !s.checking) { Text("Перевірити") }
+                            Column(Modifier.weight(1f)) {
+                                Text("Оновлення", style = MaterialTheme.typography.titleSmall)
+                                AnimatedContent(s.checking, transitionSpec = { fadeIn(tween(145)).togetherWith(fadeOut(tween(100))) },
+                                    label = "Release check status") { checking ->
+                                    Text(if(checking) "Перевіряємо…" else if(pending > 0) "Доступно: "+pending else "Перевірка релізів",
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = c.onSurfaceVariant)
+                                }
+                            }
+                            FilledTonalButton(a.onRefresh, enabled = !s.checking, contentPadding = PaddingValues(horizontal = 12.dp)) {
+                                Text("Перевірити")
+                            }
                         }
                         AnimatedVisibility(s.checking, enter = fadeIn(), exit = fadeOut()) { LinearProgressIndicator(Modifier.fillMaxWidth()) }
                     }
@@ -86,6 +110,10 @@ internal fun Library(modifier: Modifier, s: RelayUiState, a: RelayActions, add: 
                                 else -> "Відстежується"
                             }
                             Text(label, style = MaterialTheme.typography.bodySmall, color = if(row.updateAvailable) c.primary else c.onSurfaceVariant)
+                            row.authorOverride?.takeIf { it.isNotBlank() }?.let {
+                                Text("Автор: "+it, style = MaterialTheme.typography.bodySmall, color = c.onSurfaceVariant,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
                             row.error?.let { Text(it, color = c.error, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis) }
                         }
                         RelayGlyph(if(row.updateAvailable) Glyph.UPDATE else Glyph.RIGHT, color = if(row.updateAvailable)c.primary else c.onSurfaceVariant, size = 18,
@@ -96,6 +124,8 @@ internal fun Library(modifier: Modifier, s: RelayUiState, a: RelayActions, add: 
         }
     }
 }
+
+private enum class ReleaseAction { CURRENT, DOWNLOAD, UPDATE, NONE }
 
 @Composable
 internal fun Detail(modifier: Modifier, s: RelayUiState, a: RelayActions) {
@@ -109,6 +139,12 @@ internal fun Detail(modifier: Modifier, s: RelayUiState, a: RelayActions) {
     val displayUpdate = installed != null && tracking?.updateAvailable == true
     val knownCurrent = !d.busy && installed != null && tracking?.checked == true &&
         rel?.assets?.isNotEmpty() == true && tracking.latest?.tag == rel.tag && !tracking.updateAvailable
+    val action = when {
+        knownCurrent -> ReleaseAction.CURRENT
+        preferred == null -> ReleaseAction.NONE
+        displayUpdate -> ReleaseAction.UPDATE
+        else -> ReleaseAction.DOWNLOAD
+    }
     var choosing by rememberSaveable(r.ref.path, r.ref.source.name) { mutableStateOf(false) }
     LazyColumn(modifier, contentPadding = PaddingValues(horizontal = 18.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
@@ -131,12 +167,25 @@ internal fun Detail(modifier: Modifier, s: RelayUiState, a: RelayActions) {
         }
         item {
             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                if (knownCurrent) {
-                    Text("Оновлень не знайдено", style = MaterialTheme.typography.bodyMedium, color = c.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 5.dp))
-                } else if (preferred != null) {
-                    Button({ a.onInstall(r,preferred) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = !d.busy) {
-                        Text(if (displayUpdate) "Оновити" else "Завантажити")
+                AnimatedContent(action, modifier = Modifier.fillMaxWidth(),
+                    transitionSpec = { fadeIn(tween(160)).togetherWith(fadeOut(tween(105))) },
+                    label = "Recommended download action") { active ->
+                    when(active) {
+                        ReleaseAction.CURRENT -> Surface(color = c.secondaryContainer, contentColor = c.onSecondaryContainer, shape = CircleShape) {
+                            Row(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                RelayGlyph(Glyph.CHECK, size = 16)
+                                Text("Оновлень не знайдено", style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
+                        ReleaseAction.DOWNLOAD, ReleaseAction.UPDATE ->
+                            Button({ preferred?.let { a.onInstall(r,it) } }, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                                shape = CircleShape, enabled = !d.busy && preferred != null) {
+                                RelayGlyph(if (active == ReleaseAction.UPDATE) Glyph.UPDATE else Glyph.DOWN, size = 19)
+                                Spacer(Modifier.width(8.dp))
+                                Text(if (active == ReleaseAction.UPDATE) "Оновити" else "Завантажити")
+                            }
+                        ReleaseAction.NONE -> Spacer(Modifier.height(0.dp))
                     }
                 }
                 SettingsGroup {
@@ -148,7 +197,15 @@ internal fun Detail(modifier: Modifier, s: RelayUiState, a: RelayActions) {
                 }
             }
         }
-        if (d.busy) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+        item(key = "releaseProgress") {
+            AnimatedVisibility(d.busy, enter = fadeIn(tween(135)), exit = fadeOut(tween(100))) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+        }
+        item(key = "author") {
+            SectionTitle("Про програму")
+            AuthorSection(d) { a.onSaveAuthor(r, it) }
+        }
         d.error?.let { message -> item { Notice(Glyph.ERROR,"Не вдалося отримати реліз",message,"Повторити") { a.onOpen(r) } } }
         if (rel != null) {
             item {
@@ -180,6 +237,76 @@ internal fun Detail(modifier: Modifier, s: RelayUiState, a: RelayActions) {
             choosing = false
             a.onInstall(r,it)
         })
+    }
+}
+
+@Composable
+private fun AuthorSection(d: RepoDetailUi, save: (String?) -> Unit) {
+    val c = MaterialTheme.colorScheme
+    val current = d.authorOverride.orEmpty()
+    val owner = d.repo.ref.path.substringBeforeLast('/', missingDelimiterValue = "")
+    var expanded by rememberSaveable(d.repo.ref.source.name, d.repo.ref.path) { mutableStateOf(false) }
+    var draft by rememberSaveable(d.repo.ref.source.name, d.repo.ref.path) { mutableStateOf(current) }
+    val focus = LocalFocusManager.current
+    val rotation by animateFloatAsState(if(expanded)90f else 0f, tween(155), label = "Author disclosure")
+    val count = draft.trim().run { codePointCount(0, length) }
+    val valid = count <= 64
+    val changed = draft.trim() != current
+    val commit = {
+        if (valid && changed) {
+            save(draft.takeUnless { it.isBlank() })
+            focus.clearFocus()
+            expanded = false
+        }
+    }
+    SettingsGroup {
+        Row(Modifier.fillMaxWidth().semantics { stateDescription = if(expanded) "Розгорнуто" else "Згорнуто" }
+            .clickable(role = Role.Button, onClickLabel = if(expanded) "Згорнути поле автора" else "Розгорнути поле автора") {
+                if(expanded) focus.clearFocus() else draft = current
+                expanded = !expanded
+            }.heightIn(min = 58.dp).padding(horizontal = 15.dp, vertical = 9.dp),
+            horizontalArrangement = Arrangement.spacedBy(13.dp), verticalAlignment = Alignment.CenterVertically) {
+            RelayGlyph(Glyph.INFO, color = c.onSurfaceVariant, size = 20)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Автор", style = MaterialTheme.typography.titleSmall)
+                Text(if(current.isBlank()) "Необов’язково" else current+" · локально", style = MaterialTheme.typography.bodySmall,
+                    color = c.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            RelayGlyph(Glyph.RIGHT, color = c.onSurfaceVariant, modifier = Modifier.rotate(rotation), size = 16)
+        }
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(tween(190), expandFrom = Alignment.Top) + fadeIn(tween(150, delayMillis = 30)),
+            exit = shrinkVertically(tween(155), shrinkTowards = Alignment.Top) + fadeOut(tween(100)),
+        ) {
+            Column(Modifier.fillMaxWidth().padding(start = 15.dp, end = 15.dp, bottom = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                OutlinedTextField(
+                    value = draft, onValueChange = { draft = it }, label = { Text("Ім’я або команда") },
+                    modifier = Modifier.fillMaxWidth(), singleLine = true, isError = !valid,
+                    supportingText = {
+                        Text(if(valid) "Лише в Relay · $count/64" else "Щонайбільше 64 символи · $count/64")
+                    }, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { commit() }),
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                    TextButton({ draft = "" }, enabled = draft.isNotEmpty()) { Text("Очистити") }
+                    Spacer(Modifier.width(7.dp))
+                    FilledTonalButton(commit, enabled = valid && changed, shape = CircleShape) { Text("Зберегти") }
+                }
+            }
+        }
+        if(owner.isNotBlank()) {
+            SettingDivider()
+            Row(Modifier.fillMaxWidth().heightIn(min = 57.dp).padding(horizontal = 15.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(13.dp)) {
+                RelayGlyph(Glyph.GIT, color = c.onSurfaceVariant, size = 20)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Власник джерела", style = MaterialTheme.typography.titleSmall)
+                    Text(owner, style = MaterialTheme.typography.bodySmall, color = c.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
     }
 }
 
@@ -223,7 +350,10 @@ private fun byteLabel(n: Long): String = when {
 
 private enum class SettingsChoice { THEME, COLORS, ICONS }
 private val themeLabels = mapOf(RelayThemeMode.SYSTEM to "Як у системі", RelayThemeMode.LIGHT to "Світла", RelayThemeMode.DARK to "Темна")
-private val accentLabels = mapOf(RelayAccent.VIOLET to "Ірис", RelayAccent.MOSS to "Мох", RelayAccent.CORAL to "Корал", RelayAccent.BLUE to "Небо")
+private val accentLabels = mapOf(
+    RelayAccent.VIOLET to "Ірис", RelayAccent.MOSS to "Мох", RelayAccent.CORAL to "Корал", RelayAccent.BLUE to "Небо",
+    RelayAccent.TEAL to "Бірюза", RelayAccent.AMBER to "Бурштин", RelayAccent.ROSE to "Троянда", RelayAccent.SLATE to "Графіт",
+)
 private val iconLabels = mapOf(RelayIconStyle.TONAL to "Тональні", RelayIconStyle.OUTLINE to "Контурні")
 
 @Composable
@@ -289,23 +419,39 @@ internal fun Settings(modifier: Modifier, s: RelayUiState, a: RelayActions, add:
                     SettingSwitch(Glyph.PALETTE,"Кольори шпалер",null,s.dynamicColor,onChange=a.onDynamic)
                     SettingDivider()
                 }
-                Row(Modifier.fillMaxWidth().padding(horizontal=6.dp,vertical=6.dp).selectableGroup(),horizontalArrangement=Arrangement.SpaceEvenly) {
-                    RelayAccent.entries.forEach { color ->
-                        val picked = s.accent == color && (!canUseWallpaper || !s.dynamicColor)
-                        Column(Modifier.weight(1f).clip(RoundedCornerShape(13.dp)).selectable(picked,role=Role.RadioButton) {
-                            if(s.dynamicColor && canUseWallpaper) a.onDynamic(false)
-                            a.onAccent(color)
-                        }.padding(vertical=8.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(4.dp)) {
-                            Box(Modifier.size(26.dp).clip(CircleShape).background(accentSwatch(color)),contentAlignment=Alignment.Center) {
-                                if(picked) RelayGlyph(Glyph.CHECK,color=androidx.compose.ui.graphics.Color.White,size=13)
+                Column(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp).selectableGroup(),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    RelayAccent.entries.chunked(4).forEach { colors ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                            colors.forEach { color ->
+                                val picked = s.accent == color && (!canUseWallpaper || !s.dynamicColor)
+                                AccentOption(color, picked, Modifier.weight(1f)) {
+                                    if(s.dynamicColor && canUseWallpaper) a.onDynamic(false)
+                                    a.onAccent(color)
+                                }
                             }
-                            Text(accentLabels.getValue(color),style=MaterialTheme.typography.labelSmall,maxLines=1)
                         }
                     }
                 }
             }
         }, confirmButton = { TextButton({ choosing=null }) { Text("Готово") } })
         null -> Unit
+    }
+}
+
+@Composable
+private fun AccentOption(accent: RelayAccent, picked: Boolean, modifier: Modifier, select: () -> Unit) {
+    val c=MaterialTheme.colorScheme
+    val bg by animateColorAsState(if(picked)c.secondaryContainer else Color.Transparent, tween(175), label = "Accent selection")
+    val ring by animateColorAsState(if(picked)c.onSecondaryContainer else Color.Transparent, tween(175), label = "Accent ring")
+    Column(modifier.clip(RoundedCornerShape(15.dp)).background(bg)
+        .selectable(picked, role = Role.RadioButton, onClick = select).heightIn(min = 62.dp).padding(horizontal = 1.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Box(Modifier.size(34.dp).border(1.75.dp, ring, CircleShape).padding(4.dp).clip(CircleShape).background(accentSwatch(accent)),
+            contentAlignment = Alignment.Center) {
+            if(picked) RelayGlyph(Glyph.CHECK, color = Color.White, size = 13)
+        }
+        Text(accentLabels.getValue(accent), style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 

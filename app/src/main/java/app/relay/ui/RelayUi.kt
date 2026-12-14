@@ -2,7 +2,13 @@ package app.relay.ui
 
 import android.net.Uri
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.Crossfade
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -14,10 +20,12 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
@@ -25,12 +33,14 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.relay.data.Repo
+import app.relay.data.RepoRef
 import app.relay.data.Source
 import kotlinx.coroutines.delay
 
 private enum class Tab(val label: String, val icon: Glyph) {
     MARKET("Каталог", Glyph.MARKET), LIBRARY("Мої програми", Glyph.LIBRARY), SETTINGS("Налаштування", Glyph.SETTINGS)
 }
+private data class RelayPage(val tab: Tab, val detail: RepoRef? = null)
 internal fun Source.display() = if (this == Source.GITHUB) "GitHub" else "GitLab"
 
 @Composable
@@ -38,6 +48,13 @@ fun RelayUi(state: RelayUiState, actions: RelayActions) = RelayTheme(state) {
     var tab by rememberSaveable { mutableStateOf(Tab.MARKET) }
     var adding by rememberSaveable { mutableStateOf(false) }
     val requested = rememberSaveable { mutableStateOf("") }
+    val tabState = rememberSaveableStateHolder()
+    var recentDetail by remember { mutableStateOf<RepoDetailUi?>(null) }
+    SideEffect {
+        state.detail?.let { recentDetail = it }
+    }
+    val page = RelayPage(tab, state.detail?.repo?.ref)
+    val enterOffset = with(LocalDensity.current) { 13.dp.roundToPx() }
     val snack = remember { SnackbarHostState() }
     val updateCount = state.tracked.count { it.updateAvailable }
     LaunchedEffect(state.message) {
@@ -89,16 +106,34 @@ fun RelayUi(state: RelayUiState, actions: RelayActions) = RelayTheme(state) {
                 }
                 Box(Modifier.fillMaxHeight().weight(1f), contentAlignment = Alignment.TopCenter) {
                     val content = Modifier.widthIn(max = 955.dp).fillMaxSize()
-                    if (state.detail == null) {
-                        Crossfade(targetState = tab, modifier = content, animationSpec = tween(150), label = "Relay tabs") { target ->
-                            when(target) {
-                                Tab.MARKET -> Market(Modifier.fillMaxSize(),state,actions,wide,requested) { adding = true }
-                                Tab.LIBRARY -> Library(Modifier.fillMaxSize(),state,actions,{ adding = true }) { tab = Tab.MARKET }
-                                Tab.SETTINGS -> Settings(Modifier.fillMaxSize(),state,actions) { adding = true }
+                    AnimatedContent(
+                        targetState = page,
+                        modifier = content,
+                        label = "Relay screen",
+                        transitionSpec = {
+                            val opening = targetState.detail != null && initialState.detail == null
+                            val closing = targetState.detail == null && initialState.detail != null
+                            val direction = if(closing || (!opening && targetState.tab.ordinal < initialState.tab.ordinal)) -1 else 1
+                            val distance = enterOffset / if(opening || closing) 1 else 2
+                            (fadeIn(tween(155, delayMillis = 25)) +
+                                slideInHorizontally(tween(190)) { direction * distance })
+                                .togetherWith(fadeOut(tween(115)) +
+                                    slideOutHorizontally(tween(150)) { -direction * distance / 2 })
+                        },
+                    ) { target ->
+                        if (target.detail != null) {
+                            val d = state.detail?.takeIf { it.repo.ref == target.detail }
+                                ?: recentDetail?.takeIf { it.repo.ref == target.detail }
+                            if (d != null) Detail(Modifier.fillMaxSize(), state.copy(detail = d), actions)
+                        } else {
+                            tabState.SaveableStateProvider(target.tab.name) {
+                                when(target.tab) {
+                                    Tab.MARKET -> Market(Modifier.fillMaxSize(),state,actions,wide,requested) { adding = true }
+                                    Tab.LIBRARY -> Library(Modifier.fillMaxSize(),state,actions,{ adding = true }) { tab = Tab.MARKET }
+                                    Tab.SETTINGS -> Settings(Modifier.fillMaxSize(),state,actions) { adding = true }
+                                }
                             }
                         }
-                    } else {
-                        Detail(content,state,actions)
                     }
                 }
             }
@@ -180,7 +215,11 @@ private fun Market(modifier: Modifier, s: RelayUiState, a: RelayActions, wide: B
                 }
             }
         }
-        if (s.searching || queued) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+        item(key = "searchProgress") {
+            AnimatedVisibility(s.searching || queued, enter = fadeIn(tween(110)), exit = fadeOut(tween(100))) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+        }
         s.searchError?.let { error ->
             if (!queued) item { Notice(Glyph.ERROR, "Не вдалося виконати пошук", error, "Повторити", a.onSearch) }
         }
