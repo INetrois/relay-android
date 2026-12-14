@@ -19,6 +19,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import app.relay.data.AppRelease
 import app.relay.data.ReleaseClient
+import app.relay.data.RepoApiException
 import app.relay.data.Repo
 import app.relay.data.RepoRef
 import app.relay.data.Source
@@ -27,9 +28,20 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
-internal data class Tracked(val repo: Repo, val packageName: String? = null, val installedTag: String? = null, val includePrerelease: Boolean = false)
+internal data class Tracked(
+    val repo: Repo,
+    val packageName: String? = null,
+    val installedTag: String? = null,
+    val includePrerelease: Boolean = false,
+    val installedFlavor: String? = null,
+)
+
+internal fun repoKey(ref: RepoRef): String =
+    if (ref.source == Source.GITHUB) ref.webUrl.lowercase(java.util.Locale.ROOT) else ref.webUrl
+
 internal class RelayStore(context: Context) {
     val prefs = context.getSharedPreferences("relay", Context.MODE_PRIVATE)
+
     fun list(): List<Tracked> = runCatching {
         val a = JSONArray(prefs.getString("repos", "[]"))
         (0 until a.length()).mapNotNull { n ->
@@ -37,31 +49,71 @@ internal class RelayStore(context: Context) {
                 val j = a.getJSONObject(n)
                 Tracked(Repo(RepoRef(Source.valueOf(j.getString("src")), j.getString("path")),
                     j.getString("name"), j.optString("summary"), j.optInt("stars")),
-                    j.optString("package").ifBlank { null }, j.optString("tag").ifBlank { null }, j.optBoolean("prerelease"))
+                    j.optString("package").ifBlank { null }, j.optString("tag").ifBlank { null },
+                    j.optBoolean("prerelease"), j.optString("flavor").ifBlank { null })
             }.getOrNull()
-        }
+        }.distinctBy { repoKey(it.repo.ref) }
     }.getOrDefault(emptyList())
 
-    fun set(list: List<Tracked>) {
+    fun find(ref: RepoRef): Tracked? = list().firstOrNull { repoKey(it.repo.ref) == repoKey(ref) }
+
+    private fun set(list: List<Tracked>) {
         val a = JSONArray()
         list.forEach {
             a.put(JSONObject().put("src", it.repo.ref.source.name).put("path", it.repo.ref.path)
-                 .put("name", it.repo.name).put("summary", it.repo.description).put("stars", it.repo.stars)
-                 .put("package", it.packageName.orEmpty()).put("tag", it.installedTag.orEmpty()).put("prerelease", it.includePrerelease))
+                .put("name", it.repo.name).put("summary", it.repo.description).put("stars", it.repo.stars)
+                .put("package", it.packageName.orEmpty()).put("tag", it.installedTag.orEmpty())
+                .put("prerelease", it.includePrerelease).put("flavor", it.installedFlavor.orEmpty()))
         }
         prefs.edit().putString("repos", a.toString()).apply()
     }
-    fun add(repo: Repo) {
-        val cur = list()
-        if (cur.none { it.repo.ref == repo.ref }) set(cur + Tracked(repo))
+
+    fun add(repo: Repo) { addDistinct(listOf(Tracked(repo))) }
+
+    fun addDistinct(rows: List<Tracked>): List<Tracked> {
+        val existing = list()
+        val seen = existing.mapTo(mutableSetOf()) { repoKey(it.repo.ref) }
+        val added = rows.filter { seen.add(repoKey(it.repo.ref)) }
+        if (added.isNotEmpty()) set(existing + added)
+        return added
     }
-    fun installed(repo: Repo, pkg: String, tag: String) {
-        val cur = list()
-        val row = Tracked(repo, pkg, tag, cur.firstOrNull { it.repo.ref == repo.ref }?.includePrerelease == true)
-        set(if (cur.any { it.repo.ref == repo.ref }) cur.map { if (it.repo.ref == repo.ref) row else it } else cur + row)
+
+    fun remove(ref: RepoRef) {
+        val key = repoKey(ref)
+        set(list().filterNot { repoKey(it.repo.ref) == key })
+        prefs.edit().remove("seen:$key").remove("notified:$key").remove("checked:$key").apply()
     }
+
+    fun installed(repo: Repo, pkg: String, tag: String, flavor: String) {
+        val cur = list()
+        val key = repoKey(repo.ref)
+        val previous = cur.firstOrNull { repoKey(it.repo.ref) == key }
+        val row = Tracked(repo, pkg, tag, previous?.includePrerelease == true, flavor)
+        set(if (previous == null) cur + row else cur.map { if (repoKey(it.repo.ref) == key) row else it })
+        markSeen(repo.ref, tag)
+    }
+
     fun sources(): Set<Source> =
         Source.entries.filter { prefs.getBoolean("source_" + it.name, true) }.toSet()
+
+    fun sourceCoolingDown(source: Source): Boolean =
+        prefs.getLong("rate-limit:" + source.name, 0L) > System.currentTimeMillis()
+
+    fun recordRateLimit(error: RepoApiException) {
+        val now = System.currentTimeMillis()
+        val end = (error.retryAtMillis ?: now + 60_000L).coerceIn(now + 15_000L, now + 24 * 60 * 60 * 1000L)
+        val key = "rate-limit:" + error.source.name
+        if (end > prefs.getLong(key, 0L)) prefs.edit().putLong(key, end).apply()
+    }
+
+    fun checkedAt(ref: RepoRef): Long = prefs.getLong("checked:" + repoKey(ref), 0L)
+    fun markChecked(ref: RepoRef) {
+        prefs.edit().putLong("checked:" + repoKey(ref), System.currentTimeMillis()).apply()
+    }
+
+    fun seenTag(ref: RepoRef): String? = prefs.getString("seen:" + repoKey(ref), null)
+    fun markSeen(ref: RepoRef, tag: String) { prefs.edit().putString("seen:" + repoKey(ref), tag).apply() }
+    fun recordBaseline(ref: RepoRef, tag: String) { if (seenTag(ref) == null) markSeen(ref, tag) }
 }
 
 @Suppress("DEPRECATION")
@@ -114,21 +166,43 @@ class RelayWorker(context: Context, params: WorkerParameters) : CoroutineWorker(
         val client = ReleaseClient()
         val changed = mutableListOf<Pair<Tracked,AppRelease>>()
         var failures = 0
-        for (row in store.list().take(40)) {
-            val installed = packageInfo(applicationContext, row.packageName) ?: continue
-            if (row.repo.ref.source !in store.sources()) continue
+        val enabled = store.sources()
+        val rows = store.list().filter { it.repo.ref.source in enabled }
+        if (rows.isEmpty()) return Result.success()
+        val page = store.prefs.getInt("worker-scan-offset", 0).coerceAtLeast(0) % rows.size
+        val batch = (rows.drop(page) + rows.take(page)).take(24)
+        for (row in batch) {
+            val source = row.repo.ref.source
+            if (store.sourceCoolingDown(source)) continue
+            val installed = packageInfo(applicationContext, row.packageName)
             try {
-                val release = client.latestRelease(row.repo.ref, Build.SUPPORTED_ABIS.toList(), row.includePrerelease) ?: continue
-                val key = "notified:" + row.repo.ref.webUrl
-                if (isNewVersion(row.installedTag ?: installed.versionName, release.tag)
-                    && store.prefs.getString(key, "") != release.tag) changed.add(row to release)
+                val release = client.latestRelease(row.repo.ref, Build.SUPPORTED_ABIS.toList(), row.includePrerelease, maxPages = 1)
+                store.markChecked(row.repo.ref)
+                if (release == null) continue
+                val notified = "notified:" + repoKey(row.repo.ref)
+                val baseline = if (installed != null) row.installedTag ?: installed.versionName else store.seenTag(row.repo.ref)
+                if (baseline == null) {
+                    // First check is a baseline, not an update notification.
+                    store.markSeen(row.repo.ref, release.tag)
+                } else if (isNewVersion(baseline, release.tag) &&
+                    store.prefs.getString(notified, "") != release.tag) {
+                    changed.add(row to release)
+                }
             } catch (e: CancellationException) { throw e }
+            catch (e: RepoApiException) {
+                if (e.isRateLimited) store.recordRateLimit(e) else failures++
+            }
             catch (_: Exception) { failures++ }
         }
-        if (changed.isNotEmpty() && notifyUpdates(changed.map { it.first.repo.name }))
+        store.prefs.edit().putInt("worker-scan-offset", (page + batch.size) % rows.size).apply()
+        if (changed.isNotEmpty() && notifyUpdates(changed.map { it.first.repo.name })) {
             store.prefs.edit().apply {
-                changed.forEach { (row, release) -> putString("notified:" + row.repo.ref.webUrl, release.tag) }
+                changed.forEach { (row, release) ->
+                    putString("notified:" + repoKey(row.repo.ref), release.tag)
+                    putString("seen:" + repoKey(row.repo.ref), release.tag)
+                }
             }.apply()
+        }
         return if (failures > 0 && runAttemptCount < 2) Result.retry() else Result.success()
     }
 

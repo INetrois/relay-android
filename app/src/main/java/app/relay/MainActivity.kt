@@ -21,6 +21,9 @@ import androidx.lifecycle.lifecycleScope
 import app.relay.data.ApkAsset
 import app.relay.data.AppRelease
 import app.relay.data.ReleaseClient
+import app.relay.data.RepoApiException
+import app.relay.data.apkFlavor
+import app.relay.data.recommendedApk
 import app.relay.data.ObtainiumImporter
 import app.relay.data.Repo
 import app.relay.data.RepoRef
@@ -48,8 +51,10 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 private data class ReleaseStatus(val release: AppRelease?, val error: String? = null)
-private data class Staged(val repo: Repo, val tag: String, val apk: PreparedApk)
-private data class InstallAttempt(val repo: Repo, val tag: String, val pkg: String, val expected: Long, val started: Long)
+private data class Staged(val repo: Repo, val tag: String, val apk: PreparedApk, val assetName: String)
+private data class InstallAttempt(val repo: Repo, val tag: String, val pkg: String, val expected: Long, val started: Long, val assetName: String?)
+private data class ReleaseCheck(val repo: Repo, val detailed: Boolean = false)
+private const val FOREGROUND_CHECKS_PER_SOURCE = 12
 
 class MainActivity : ComponentActivity() {
     private val store by lazy { RelayStore(applicationContext) }
@@ -60,10 +65,13 @@ class MainActivity : ComponentActivity() {
     private var installAllowed by mutableStateOf(false)
     private var downloading = false
     private var searchJob: Job? = null
-    private var detailJob: Job? = null
-    private var backgroundJob: Job? = null
+    private var checkJob: Job? = null
     private var installProbe: Job? = null
-    private val available = mutableMapOf<RepoRef, ReleaseStatus>()
+    private var activeCheck: String? = null
+    private val available = mutableMapOf<String, ReleaseStatus>()
+    private val pendingChecks = linkedMapOf<String, ReleaseCheck>()
+    private val detailedChecks = mutableSetOf<String>()
+    private var reportCheckedKeys: Set<String>? = null
     private val featured = listOf(
         Repo(RepoRef(Source.GITHUB,"localsend/localsend"),"LocalSend","Передавання файлів між пристроями в локальній мережі",0),
         Repo(RepoRef(Source.GITHUB,"AntennaPod/AntennaPod"),"AntennaPod","Менеджер подкастів",0),
@@ -97,6 +105,9 @@ class MainActivity : ComponentActivity() {
         state = state.copy(results = featured.filter { it.ref.source in state.sources })
         refreshRows()
         scheduleRelay(this, state.autoCheck, state.onlyWifi)
+        // A large import is saved in full. Give repos not reached by its first batch a turn later.
+        val queuedBefore = store.list().filter { store.checkedAt(it.repo.ref) == 0L }
+        if (queuedBefore.isNotEmpty()) queueChecks(queuedBefore.map { it.repo })
         val actions = RelayActions(
             onQuery = { query ->
                 searchJob?.cancel()
@@ -111,7 +122,7 @@ class MainActivity : ComponentActivity() {
             },
             onSearch = ::search,
             onOpen = ::open,
-            onClose = { detailJob?.cancel(); state = state.copy(detail = null) },
+            onClose = { state = state.copy(detail = null) },
             onRefresh = ::refresh,
             onAutoCheck = { value ->
                 p.edit().putBoolean("auto", value).apply()
@@ -227,87 +238,151 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private suspend fun release(repo: Repo): ReleaseStatus = try {
-        ReleaseStatus(client.latestRelease(repo.ref, Build.SUPPORTED_ABIS.toList(),
-            store.list().firstOrNull { it.repo.ref == repo.ref }?.includePrerelease == true))
-    } catch (e: CancellationException) { throw e }
-    catch (e: Exception) { ReleaseStatus(null, format(e)) }
+    private suspend fun release(repo: Repo, detailed: Boolean): ReleaseStatus {
+        if (repo.ref.source !in state.sources) return ReleaseStatus(null, "Це джерело вимкнене.")
+        if (store.sourceCoolingDown(repo.ref.source)) return ReleaseStatus(null, "Ліміт запитів. Спробуй пізніше.")
+        return try {
+            val found = client.latestRelease(repo.ref, Build.SUPPORTED_ABIS.toList(),
+                store.find(repo.ref)?.includePrerelease == true, maxPages = if (detailed) 3 else 1)
+            if (store.find(repo.ref) != null) {
+                store.markChecked(repo.ref)
+                if (found != null) store.recordBaseline(repo.ref, found.tag)
+            }
+            ReleaseStatus(found)
+        } catch (e: CancellationException) { throw e }
+        catch (e: RepoApiException) {
+            if (e.isRateLimited) store.recordRateLimit(e)
+            ReleaseStatus(null, format(e))
+        } catch (e: Exception) { ReleaseStatus(null, format(e)) }
+    }
 
     private fun open(repo: Repo) {
-        detailJob?.cancel()
-        val row = store.list().firstOrNull { it.repo.ref == repo.ref }
-        state = state.copy(detail = RepoDetailUi(repo, available[repo.ref]?.release, true,
-            tracked = row != null, installedVersion = packageInfo(this, row?.packageName)?.versionName))
-        detailJob = lifecycleScope.launch {
-            val result = release(repo)
-            available[repo.ref] = result
-            if (state.detail?.repo?.ref == repo.ref) state = state.copy(detail = state.detail?.copy(
-                release = result.release, busy = false, error = result.error))
-            refreshRows()
-        }
+        val stored = store.find(repo.ref)
+        val target = stored?.repo ?: repo
+        state = state.copy(detail = RepoDetailUi(target))
+        queueChecks(listOf(target), detailed = true)
     }
 
     private fun refreshRows() {
         val rows = store.list().map { row ->
             val pkg = packageInfo(this, row.packageName)
-            val status = available[row.repo.ref]
-            TrackedRepoUi(row.repo, pkg?.versionName, status?.release,
-                pkg != null && status?.release?.let { isNewVersion(row.installedTag ?: pkg.versionName, it.tag) } == true,
-                row.packageName, status?.error)
+            val key = repoKey(row.repo.ref)
+            val status = available[key]
+            TrackedRepoUi(
+                repo = row.repo, installedVersion = pkg?.versionName, latest = status?.release,
+                updateAvailable = pkg != null && status?.release?.let { isNewVersion(row.installedTag ?: pkg.versionName, it.tag) } == true,
+                packageName = row.packageName, error = status?.error,
+                checking = key == activeCheck || key in pendingChecks, checked = status != null,
+            )
         }
         val detail = state.detail?.let { detail ->
-            val current = rows.firstOrNull { it.repo.ref == detail.repo.ref }
-            detail.copy(tracked = current != null, installedVersion = current?.installedVersion)
+            val key = repoKey(detail.repo.ref)
+            val current = rows.firstOrNull { repoKey(it.repo.ref) == key }
+            val status = available[key]
+            val assets = status?.release?.assets.orEmpty()
+            val tracked = store.find(detail.repo.ref)
+            detail.copy(
+                tracked = current != null, installedVersion = current?.installedVersion,
+                release = status?.release, error = status?.error,
+                busy = key == activeCheck || key in pendingChecks,
+                recommended = recommendedApk(assets, Build.SUPPORTED_ABIS.toList(), tracked?.installedFlavor,
+                    installedFlavorUnknown = tracked?.packageName != null && tracked.installedFlavor == null),
+            )
         }
-        state = state.copy(tracked = rows, detail = detail)
+        state = state.copy(tracked = rows, detail = detail, checking = activeCheck != null || pendingChecks.isNotEmpty())
+    }
+
+    private fun queueChecks(repos: List<Repo>, detailed: Boolean = false, manualReport: Boolean = false): Int {
+        val checks = mutableListOf<String>()
+        val perSource = mutableMapOf<Source, Int>()
+        repos.distinctBy { repoKey(it.ref) }.forEach { repo ->
+            val key = repoKey(repo.ref)
+            if (repo.ref.source !in state.sources) {
+                if (detailed) available[key] = ReleaseStatus(null, "Це джерело вимкнене.")
+                return@forEach
+            }
+            if (store.sourceCoolingDown(repo.ref.source)) {
+                available[key] = ReleaseStatus(null, "Ліміт запитів. Спробуй пізніше.")
+                return@forEach
+            }
+            if (key == activeCheck) return@forEach
+            val n = perSource.getOrDefault(repo.ref.source, 0)
+            if (!detailed && n >= FOREGROUND_CHECKS_PER_SOURCE) return@forEach
+            perSource[repo.ref.source] = n + 1
+            val request = pendingChecks[key] ?: ReleaseCheck(repo, detailed)
+            pendingChecks[key] = if (detailed) request.copy(detailed = true) else request
+            if (detailed) detailedChecks.add(key)
+            checks.add(key)
+        }
+        if (manualReport) reportCheckedKeys = checks.toSet().takeIf { it.isNotEmpty() }
+        refreshRows()
+        if (checkJob?.isActive != true && pendingChecks.isNotEmpty()) {
+            checkJob = lifecycleScope.launch {
+                try {
+                    while (pendingChecks.isNotEmpty()) {
+                        val key = detailedChecks.firstOrNull { it in pendingChecks } ?: pendingChecks.keys.first()
+                        detailedChecks.remove(key)
+                        val check = pendingChecks.remove(key) ?: continue
+                        activeCheck = key
+                        refreshRows()
+                        available[key] = release(check.repo, check.detailed)
+                        activeCheck = null
+                        refreshRows()
+                        if (pendingChecks.isNotEmpty()) delay(250)
+                    }
+                } finally {
+                    activeCheck = null
+                    checkJob = null
+                    refreshRows()
+                }
+                reportCheckedKeys?.let { keys ->
+                    reportCheckedKeys = null
+                    val count = state.tracked.count { repoKey(it.repo.ref) in keys && it.updateAvailable }
+                    val failures = keys.count { available[it]?.error != null }
+                    say("Перевірено: ${keys.size} · Оновлень: $count" + if (failures > 0) " · Помилок: $failures" else "")
+                }
+            }
+        }
+        return checks.size
     }
 
     private fun refresh() {
-        if (backgroundJob?.isActive == true) return
+        if (state.checking) return
         val rows = store.list().filter { it.repo.ref.source in state.sources }
-        if (rows.isEmpty()) { say("Спочатку додай програму до відстеження."); return }
-        state = state.copy(checking = true)
-        backgroundJob = lifecycleScope.launch {
-            for (entry in rows.take(40)) available[entry.repo.ref] = release(entry.repo)
-            refreshRows()
-            state = state.copy(checking = false)
-            val n = state.tracked.count { it.updateAvailable }
-            val failures = rows.count { available[it.repo.ref]?.error != null }
-            say(when {
-                failures > 0 -> "Оновлень: $n. Не вдалося перевірити: $failures."
-                n > 0 -> "Доступно оновлень: $n"
-                else -> "Нових оновлень не знайдено."
-            })
+        if (rows.isEmpty()) { say("Спочатку додай програму з увімкненого джерела."); return }
+        val uncheckedFirst = rows.sortedBy { store.checkedAt(it.repo.ref) }
+        if (queueChecks(uncheckedFirst.map { it.repo }, manualReport = true) == 0) {
+            say("Джерела тимчасово обмежили запити. Спробуй пізніше.")
         }
     }
 
     private fun toggleTracked(repo: Repo) {
-        val rows = store.list()
-        if (rows.any { it.repo.ref == repo.ref }) {
-            store.set(rows.filterNot { it.repo.ref == repo.ref })
+        val row = store.find(repo.ref)
+        if (row != null) {
+            store.remove(repo.ref)
+            val key = repoKey(repo.ref)
+            if (state.detail?.let { repoKey(it.repo.ref) } != key) {
+                pendingChecks.remove(key)
+                detailedChecks.remove(key)
+            }
+            refreshRows()
             say("Відстеження вимкнено.")
         } else {
             store.add(repo)
-            say("Додано до відстежуваних.")
+            val started = queueChecks(listOf(repo))
+            if (started == 0) say("Додано до відстежуваних.")
         }
-        refreshRows()
     }
 
     private fun addUrl(value: String) {
-        if (state.adding) return
         val ref = client.parseRepoUrl(value)
         if (ref == null) { say("Встав посилання на відкритий репозиторій GitHub або GitLab.com."); return }
-        state = state.copy(adding = true)
-        lifecycleScope.launch {
-            try {
-                val repo = client.repository(ref)
-                store.add(repo)
-                refreshRows()
-                open(repo)
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { say(format(e)) }
-            finally { state = state.copy(adding = false) }
-        }
+        val existing = store.find(ref)
+        val repo = existing?.repo ?: Repo(ref, ref.path.substringAfterLast('/'), "", 0)
+        if (existing == null) store.add(repo)
+        open(repo)
+        if (existing != null) say("Цей репозиторій уже відстежується.")
+        else if (ref.source !in state.sources) say("Додано до відстежуваних. Це джерело вимкнене.")
     }
 
     private fun importBackup(uri: Uri) {
@@ -318,17 +393,16 @@ class MainActivity : ComponentActivity() {
                         ?: throw java.io.IOException("Android не зміг відкрити вибраний файл.")
                     input.use { ObtainiumImporter(client).read(it) }
                 }
-                val existing = store.list()
-                fun key(ref: RepoRef) = if (ref.source == Source.GITHUB) ref.webUrl.lowercase() else ref.webUrl
-                val keys = existing.map { key(it.repo.ref) }.toHashSet()
-                val additions = result.apps.filter { keys.add(key(it.ref)) }.map {
+                val candidates = result.apps.map {
                     Tracked(Repo(it.ref, it.name ?: it.ref.path.substringAfterLast('/'), "", 0),
                         includePrerelease = it.includePrerelease)
                 }
-                if (additions.isNotEmpty()) store.set(existing + additions)
-                refreshRows()
+                val additions = store.addDistinct(candidates)
+                val started = queueChecks(additions.map { it.repo })
                 val duplicates = result.duplicates + result.apps.size - additions.size
-                say("Імпортовано: " + additions.size + " · Повтори: " + duplicates + " · Пропущено: " + result.skipped)
+                say("Імпортовано: ${additions.size} · Повтори: $duplicates · Пропущено: ${result.skipped}" +
+                    (if (started > 0) "\nПеревіряю: $started." else "") +
+                    (if (started < additions.size) " Інші доступні з «Перевірити»." else ""))
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { say(format(e)) }
         }
@@ -337,9 +411,9 @@ class MainActivity : ComponentActivity() {
     private fun download(repo: Repo, asset: ApkAsset) {
         if (downloading || staged != null) { say("Інше встановлення ще триває."); return }
         if (repo.ref.source !in state.sources) { say("Спочатку увімкни це джерело."); return }
-        val release = available[repo.ref]?.release
+        val release = available[repoKey(repo.ref)]?.release
         if (release == null || asset !in release.assets) { say("Спочатку перевір реліз повторно."); return }
-        val tracked = store.list().firstOrNull { it.repo.ref == repo.ref }
+        val tracked = store.find(repo.ref)
         downloading = true
         say("Завантажується APK: ${asset.name}")
         lifecycleScope.launch {
@@ -347,7 +421,7 @@ class MainActivity : ComponentActivity() {
                 val source = if (repo.ref.source == Source.GITHUB) ApkSource.GITHUB else ApkSource.GITLAB
                 val apk = installer.prepare(ApkRequest(source, asset.url, asset.sha256, tracked?.packageName))
                 installAllowed = installer.unknownSourcesSettings() == null
-                staged = Staged(repo, release.tag, apk)
+                staged = Staged(repo, release.tag, apk, asset.name)
                 state = state.copy(message = null)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { say(format(e)) }
@@ -359,7 +433,7 @@ class MainActivity : ComponentActivity() {
         val token = JSONObject().put("source", item.repo.ref.source.name).put("path", item.repo.ref.path)
             .put("name", item.repo.name).put("desc", item.repo.description).put("stars", item.repo.stars)
             .put("pkg", item.apk.packageName).put("code", item.apk.versionCode).put("tag", item.tag)
-            .put("started", System.currentTimeMillis())
+            .put("started", System.currentTimeMillis()).put("asset", item.assetName)
         store.prefs.edit().putString("attempt", token.toString()).apply()
         try {
             staged = null
@@ -374,7 +448,7 @@ class MainActivity : ComponentActivity() {
         val j = JSONObject(store.prefs.getString("attempt", null) ?: return null)
         InstallAttempt(Repo(RepoRef(Source.valueOf(j.getString("source")), j.getString("path")),
             j.getString("name"), j.optString("desc"), j.optInt("stars")), j.getString("tag"),
-            j.getString("pkg"), j.getLong("code"), j.getLong("started"))
+            j.getString("pkg"), j.getLong("code"), j.getLong("started"), j.optString("asset").ifBlank { null })
     }.getOrNull()
 
     private fun checkAttempt(settled: Boolean, accepted: Boolean = false) {
@@ -382,15 +456,22 @@ class MainActivity : ComponentActivity() {
         if (!settled && installProbe?.isActive == true) return
         installProbe?.cancel()
         installProbe = lifecycleScope.launch {
-            delay(if (settled) 700 else 220)
-            val match = packageInfo(this@MainActivity, record.pkg)?.let {
-                it.code() == record.expected && it.lastUpdateTime >= record.started - 3000
-            } == true
-            if (match || accepted) {
-                store.installed(record.repo, record.pkg, record.tag)
+            var confirmed = false
+            for (probe in 0 until if (accepted) 5 else 1) {
+                delay(if (settled) 650 else 220)
+                confirmed = packageInfo(this@MainActivity, record.pkg)?.let {
+                    it.code() == record.expected && it.lastUpdateTime >= record.started - 1000
+                } == true
+                if (confirmed) break
+            }
+            if (confirmed) {
+                store.installed(record.repo, record.pkg, record.tag, record.assetName?.let(::apkFlavor) ?: "!manual")
                 refreshRows()
                 store.prefs.edit().remove("attempt").apply()
-                say(if (match) "Встановлено: ${record.repo.name}" else "Android підтвердив встановлення.")
+                say("Встановлено: ${record.repo.name}")
+            } else if (accepted) {
+                // Some APKS have no launcher and remain invisible to Relay. Do not claim installation.
+                say("Встановлювач закрився, але Relay ще не бачить встановлену версію.")
             } else if (settled || System.currentTimeMillis() - record.started > 900_000L) {
                 store.prefs.edit().remove("attempt").apply()
                 if (settled) say("Встановлення скасовано або Android не підтвердив результат.")

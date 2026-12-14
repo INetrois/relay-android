@@ -16,6 +16,8 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -44,6 +46,7 @@ private fun palette(accent: RelayAccent) = when (accent) {
     RelayAccent.BLUE -> Palette(c(0xFF225BA5), c(0xFFA7C8FF), c(0xFFD6E4FF), c(0xFF052D63), c(0xFF154582), c(0xFF505F79))
 }
 internal fun accentSwatch(accent: RelayAccent) = palette(accent).primary
+internal val LocalRelayIconStyle = staticCompositionLocalOf { RelayIconStyle.TONAL }
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -70,16 +73,16 @@ internal fun RelayTheme(state: RelayUiState, content: @Composable () -> Unit) {
             primary = p.onDark, onPrimary = p.ink, primaryContainer = p.darkContainer, onPrimaryContainer = p.container,
             secondary = c(0xFFC8C0D9), secondaryContainer = c(0xFF403951), onSecondaryContainer = c(0xFFECE4FF),
             tertiary = c(0xFF98D2CB), tertiaryContainer = c(0xFF004E4A), onTertiaryContainer = c(0xFFB3EEE5),
-            surface = c(0xFF14131A), onSurface = c(0xFFE8E4F0), background = c(0xFF14131A), onBackground = c(0xFFE8E4F0),
-            surfaceContainerLow = c(0xFF1E1C25), surfaceContainer = c(0xFF24212C), surfaceContainerHigh = c(0xFF302D39), surfaceContainerHighest = c(0xFF3D3948),
+            surface = c(0xFF151517), onSurface = c(0xFFE8E7E9), background = c(0xFF151517), onBackground = c(0xFFE8E7E9),
+            surfaceContainerLow = c(0xFF202024), surfaceContainer = c(0xFF26262B), surfaceContainerHigh = c(0xFF313137), surfaceContainerHighest = c(0xFF3D3D43),
             surfaceVariant = c(0xFF484454), onSurfaceVariant = c(0xFFCBC4D6), outline = c(0xFF9590A0), outlineVariant = c(0xFF484454),
         )
         else -> lightColorScheme(
             primary = p.primary, onPrimary = Color.White, primaryContainer = p.container, onPrimaryContainer = p.ink,
             secondary = p.secondary, secondaryContainer = c(0xFFE7E0F5), onSecondaryContainer = c(0xFF261F38),
             tertiary = c(0xFF216662), tertiaryContainer = c(0xFFB8ECE5), onTertiaryContainer = c(0xFF00201E),
-            surface = c(0xFFFDF8FF), onSurface = c(0xFF1D1B27), background = c(0xFFFDF8FF), onBackground = c(0xFF1D1B27),
-            surfaceContainerLow = c(0xFFF8F0FD), surfaceContainer = c(0xFFEEE9F6), surfaceContainerHigh = c(0xFFE8E3F0), surfaceContainerHighest = c(0xFFE4DDF0),
+            surface = c(0xFFFAF9FC), onSurface = c(0xFF1E1E22), background = c(0xFFFAF9FC), onBackground = c(0xFF1E1E22),
+            surfaceContainerLow = c(0xFFF1F0F4), surfaceContainer = c(0xFFEBEAF0), surfaceContainerHigh = c(0xFFE5E4EA), surfaceContainerHighest = c(0xFFDAD9DF),
             surfaceVariant = c(0xFFE6DFF1), onSurfaceVariant = c(0xFF484355), outline = c(0xFF7C758A), outlineVariant = c(0xFFCCC4D8),
         )
     }
@@ -96,7 +99,7 @@ internal fun RelayTheme(state: RelayUiState, content: @Composable () -> Unit) {
         shapes = Shapes(
             extraSmall = RoundedCornerShape(10.dp), small = RoundedCornerShape(14.dp),
             medium = RoundedCornerShape(22.dp), large = RoundedCornerShape(30.dp), extraLarge = RoundedCornerShape(36.dp),
-        ), content = content,
+        ), content = { CompositionLocalProvider(LocalRelayIconStyle provides state.iconStyle, content = content) },
     )
 }
 

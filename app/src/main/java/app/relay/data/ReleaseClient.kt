@@ -82,12 +82,13 @@ class ReleaseClient internal constructor(private val get: (Source, String) -> St
     suspend fun latestRelease(
         ref: RepoRef,
         supportedAbis: List<String>,
-        includePrerelease: Boolean = false
+        includePrerelease: Boolean = false,
+        maxPages: Int = 3
     ): AppRelease? = withContext(Dispatchers.IO) {
         decoded(ref.source) {
             // GitHub's API has no server-side asset filename/ABI filter. GitLab release links
             // likewise require selection on the client. Bound fallback to avoid exhausting API limits.
-            for (page in 1..3) {
+            for (page in 1..maxPages.coerceIn(1, 3)) {
                 val body = get(ref.source, "${repoApi(ref)}/releases?per_page=20&page=$page")
                 val releases = JSONArray(body)
                 val usable = releases.objects().mapNotNull { parseRelease(ref, it, supportedAbis) }
@@ -160,7 +161,7 @@ private fun parseRelease(ref: RepoRef, release: JSONObject, abis: List<String>):
     val prerelease = if (gh) release.optBoolean("prerelease", false) else PRERELEASE.containsMatchIn(tag)
     val links = if (gh) release.optJSONArray("assets") else release.optJSONObject("assets")?.optJSONArray("links")
     val assets = links?.objects()?.mapNotNull { parseAsset(ref, it) }?.mapNotNull { asset ->
-        assetRank(asset.name, abis)?.let { rank -> rank to asset }
+        apkAbiRank(asset.name, abis)?.let { rank -> rank to asset }
     }?.sortedBy { it.first }?.map { it.second }?.distinctBy { it.url }?.toList().orEmpty()
     if (assets.isEmpty()) return null
     val url = (if (gh) release.string("html_url") else release.optJSONObject("_links")?.string("self").orEmpty())
@@ -173,21 +174,6 @@ private fun parseRelease(ref: RepoRef, release: JSONObject, abis: List<String>):
 
 private val PRERELEASE = Regex("""(?i)(?:^|[-._])(alpha|beta|preview|nightly|canary|dev|rc|snapshot)(?:[0-9]|$|[-._])""")
 private val SHA256 = Regex("""(?i)sha256:([0-9a-f]{64})""")
-private val SPLIT_NAME = Regex("""(?i)^(split_config|config|split)[._-].*\.apk$""")
-private val ABI_PATTERNS = listOf(
-    "arm64-v8a" to "arm64[-_]?v8a|arm64|aarch64",
-    "armeabi-v7a" to "armeabi[-_]?v7a|armv7a?|armhf",
-    "x86_64" to "x86[-_]?64|x64|amd64",
-    "x86" to "x86(?![-_]?64)|i[3-6]86"
-).map { (abi, pattern) -> abi to Regex("(?i)(?:^|[^a-z0-9])(?:$pattern)(?=$|[^a-z0-9])") }
-
-private fun assetRank(name: String, abis: List<String>): Int? {
-    val named = ABI_PATTERNS.filter { it.second.containsMatchIn(name) }.map { it.first }.toSet()
-    if (named.isEmpty()) return if (name.contains("universal", true)) 40 else 50
-    if (abis.isEmpty()) return 60
-    return abis.indexOfFirst { it.lowercase() in named }.takeIf { it >= 0 }
-}
-
 private fun parseAsset(ref: RepoRef, json: JSONObject): ApkAsset? {
     val source = ref.source
     if (source == Source.GITHUB && json.string("state").let { it.isNotEmpty() && it != "uploaded" }) return null
@@ -199,7 +185,7 @@ private fun parseAsset(ref: RepoRef, json: JSONObject): ApkAsset? {
         val filename = sequenceOf(uri.path.substringAfterLast('/'), json.string("name"))
             .firstOrNull { it.endsWith(".apk", ignoreCase = true) && it.none { c -> c == '/' || c == '\\' || c.isISOControl() } }
             ?: continue
-        if (SPLIT_NAME.matches(filename)) continue
+        if (isSplitApkFilename(filename)) continue
         return ApkAsset(filename, uri.toASCIIString(), json.optLong("size", -1).takeIf { it >= 0 },
             if (source == Source.GITHUB) SHA256.matchEntire(json.string("digest"))?.groupValues?.get(1)?.lowercase() else null)
     }

@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_preview:
-        description: Publish the v0.1.0 preview if it does not already exist
+        description: Publish the preview for the version in this build if it does not already exist
         type: boolean
         default: false
   push:
@@ -16,6 +16,8 @@ jobs:
   android:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      version: ${{ steps.apk.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -42,11 +44,18 @@ jobs:
       - name: Build and test
         run: ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest
       - name: Collect APK and checksum
+        id: apk
+        shell: bash
         run: |
+          source_apk=app/build/outputs/apk/debug/app-debug.apk
+          version=$("$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$source_apk" |
+            sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p")
+          [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/Relay-0.1.0-debug.apk
+          cp "$source_apk" "dist/Relay-$version-debug.apk"
           cd dist
-          sha256sum Relay-0.1.0-debug.apk > Relay-0.1.0-debug.apk.sha256
+          sha256sum "Relay-$version-debug.apk" > "Relay-$version-debug.apk.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: Relay-Android-debug
@@ -57,29 +66,31 @@ jobs:
     needs: android
     if: >-
       ${{ github.ref == 'refs/heads/main' &&
-          ((github.event_name == 'workflow_dispatch' && inputs.publish_preview) ||
-           (github.event_name == 'push' && github.event.head_commit.message == 'Set up Relay Android builds and v0.1.0 preview')) }}
+          github.event_name == 'workflow_dispatch' && inputs.publish_preview }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    concurrency: relay-v0-1-0-release
+    concurrency: relay-preview-release
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: Relay-Android-debug
           path: dist
-      - name: Publish the first preview
+      - name: Publish requested preview
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.android.outputs.version }}
         shell: bash
         run: |
+          [[ "$VERSION" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
           cd dist
-          sha256sum -c Relay-0.1.0-debug.apk.sha256
-          if gh release view v0.1.0 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          file="Relay-$VERSION-debug.apk"
+          sha256sum -c "$file.sha256"
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Preview already exists; nothing overwritten."
           else
-            gh release create v0.1.0 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-              --prerelease --title "Relay 0.1.0 · Preview" \
-              --notes "Тестова debug-збірка для Android 8+. Пошук GitHub/GitLab, завантаження APK, оновлення й імпорт Obtainium. Збірки з іншим підписом не встановлюються поверх цієї." \
-              Relay-0.1.0-debug.apk Relay-0.1.0-debug.apk.sha256
+            gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --prerelease --title "Relay $VERSION · Preview" \
+              --notes "Тестова debug-збірка для Android 8+. Збірки з іншим підписом не встановлюються поверх цієї." \
+              "$file" "$file.sha256"
           fi

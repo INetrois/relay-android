@@ -16,6 +16,8 @@ data class TrackedRepoUi(
     val updateAvailable: Boolean = false,
     val packageName: String? = null,
     val error: String? = null,
+    val checking: Boolean = false,
+    val checked: Boolean = false,
 )
 
 data class RepoDetailUi(
@@ -25,6 +27,7 @@ data class RepoDetailUi(
     val error: String? = null,
     val tracked: Boolean = false,
     val installedVersion: String? = null,
+    val recommended: ApkAsset? = null,
 )
 
 data class RelayUiState(
