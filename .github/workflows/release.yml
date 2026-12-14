@@ -1,0 +1,262 @@
+name: Release Relay
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A release is a one-way publication. Never cancel an in-progress run or replace its files.
+concurrency:
+  group: relay-signed-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build unsigned release
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      version: ${{ steps.metadata.outputs.version }}
+      version_code: ${{ steps.metadata.outputs.version_code }}
+      artifact: ${{ steps.metadata.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Set up pinned Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME="$RUNNER_TEMP/relay-sdk"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$ANDROID_HOME" "$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          curl --fail --silent --show-error --location --retry 2 \
+            'https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip' \
+            -o "$RUNNER_TEMP/relay-cli.zip"
+          printf '%s  %s\n' 004febf4fc1c08a429c3a8bb9811ce5b48c69652 "$RUNNER_TEMP/relay-cli.zip" | sha1sum -c -
+          unzip -q "$RUNNER_TEMP/relay-cli.zip" -d "$RUNNER_TEMP/relay-cli"
+          mv "$RUNNER_TEMP/relay-cli/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          (set +o pipefail; yes | "$sdk" --sdk_root="$ANDROID_HOME" --licenses >/dev/null)
+          "$sdk" --sdk_root="$ANDROID_HOME" 'platforms;android-37.0' 'build-tools;36.0.0'
+      - name: Build and test without signing credentials
+        shell: bash
+        run: ./gradlew --no-daemon :app:testReleaseUnitTest :app:assembleRelease
+      - name: Validate unsigned APK and select its release notes
+        id: metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=app/build/outputs/apk/release/app-release-unsigned.apk
+          test -s "$file"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          if "$tools/apksigner" verify "$file" >/dev/null 2>&1; then
+            echo "::error::The build unexpectedly produced an already signed APK."
+            exit 1
+          fi
+          badging=$("$tools/aapt" dump badging "$file")
+          manifest=$(sed -n '/^package: /p' <<< "$badging")
+          package=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<< "$manifest")
+          code=$(sed -n "s/^package: .*versionCode='\([^']*\)'.*/\1/p" <<< "$manifest")
+          version=$(sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p" <<< "$manifest")
+          [[ "$package" == app.relay && "$code" =~ ^[1-9][0-9]*$ ]]
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if grep -q '^application-debuggable' <<< "$badging"; then
+            echo "::error::Debuggable APKs cannot be published."
+            exit 1
+          fi
+          notes="docs/release-notes/$version.md"
+          if [[ ! -f "$notes" || ! -s "$notes" || -L "$notes" ]]; then
+            echo "::error::Add nonempty release notes in $notes before publishing."
+            exit 1
+          fi
+          mkdir -p unsigned
+          cp -- "$file" unsigned/Relay-unsigned.apk
+          cp -- "$notes" unsigned/release-notes.md
+          printf 'version=%s\nversion_code=%s\nartifact=relay-unsigned-%s-%s\n' \
+            "$version" "$code" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.metadata.outputs.artifact }}
+          path: unsigned/
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    name: Sign and verify the release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      sha256: ${{ steps.sign.outputs.sha256 }}
+      artifact: ${{ steps.sign.outputs.artifact }}
+    steps:
+      # This job intentionally does not check out or execute repository code.
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: unsigned
+      - name: Fetch pinned Android signing tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/relay-build-tools.zip"
+          curl --fail --silent --show-error --location --retry 2 \
+            'https://dl.google.com/android/repository/build-tools_r36_linux.zip' -o "$archive"
+          printf '%s  %s\n' b0b6376977657e8ad9b969bacf4093601da2c6fb "$archive" | sha1sum -c -
+          printf '%s  %s\n' 5d9ac77fb6ff43d9da518a337b4fcf8f9097113df531d99ccefe80ef7ce8250b "$archive" | sha256sum -c -
+          unzip -q "$archive" \
+            android-16/apksigner android-16/zipalign android-16/aapt \
+            android-16/lib/apksigner.jar android-16/lib64/libc++.so \
+            -d "$RUNNER_TEMP/relay-build-tools"
+          tools="$RUNNER_TEMP/relay-build-tools/android-16"
+          test -x "$tools/apksigner"
+          test -x "$tools/zipalign"
+          test -x "$tools/aapt"
+          printf 'RELAY_RELEASE_TOOLS=%s\n' "$tools" >> "$GITHUB_ENV"
+      - name: Sign with the configured Relay key
+        id: sign
+        shell: bash
+        env:
+          RELAY_SIGNING_STORE_BASE64: ${{ secrets.RELAY_SIGNING_STORE_BASE64 }}
+          RELAY_SIGNING_PASSWORD: ${{ secrets.RELAY_SIGNING_PASSWORD }}
+          RELAY_SIGNER_SHA256: ${{ vars.RELAY_SIGNER_SHA256 }}
+          VERSION: ${{ needs.build.outputs.version }}
+          VERSION_CODE: ${{ needs.build.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          set +x
+          export LC_ALL=C LANG=C
+          umask 077
+          if [[ -z "$RELAY_SIGNING_STORE_BASE64" || -z "$RELAY_SIGNING_PASSWORD" ]]; then
+            echo "::error::Configure RELAY_SIGNING_STORE_BASE64 and RELAY_SIGNING_PASSWORD in repository Actions secrets. Nothing was published."
+            exit 1
+          fi
+          expected=${RELAY_SIGNER_SHA256//:/}
+          expected=${expected,,}
+          if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Configure the RELAY_SIGNER_SHA256 repository variable with the expected certificate fingerprint. Nothing was published."
+            exit 1
+          fi
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$VERSION_CODE" =~ ^[1-9][0-9]*$ ]]
+          test -s unsigned/Relay-unsigned.apk
+          test -s unsigned/release-notes.md
+          keydir=$(mktemp -d "$RUNNER_TEMP/relay-sign.XXXXXXXX")
+          trap 'rm -rf -- "$keydir"' EXIT
+          key="$keydir/relay.p12"
+          printf '%s' "$RELAY_SIGNING_STORE_BASE64" | base64 --decode > "$key"
+          unset RELAY_SIGNING_STORE_BASE64
+          test -s "$key"
+          keytool -exportcert -storetype PKCS12 -keystore "$key" -alias relay \
+            -storepass:env RELAY_SIGNING_PASSWORD -file "$keydir/cert.der" >/dev/null 2>&1
+          read -r key_sha _ < <(sha256sum "$keydir/cert.der")
+          if [[ "$key_sha" != "$expected" ]]; then
+            echo "::error::Keystore certificate does not match RELAY_SIGNER_SHA256. Nothing was published."
+            exit 1
+          fi
+          subject=$(openssl x509 -inform DER -in "$keydir/cert.der" -noout -subject -nameopt RFC2253)
+          if grep -Eqi '(^|[=,])CN=Android Debug(,|$)' <<< "$subject"; then
+            echo "::error::The standard Android debug certificate is not allowed."
+            exit 1
+          fi
+          tools="$RELAY_RELEASE_TOOLS"
+          "$tools/zipalign" -P 16 -f 4 unsigned/Relay-unsigned.apk "$keydir/aligned.apk"
+          mkdir -p signed
+          release_apk="signed/Relay-$VERSION.apk"
+          "$tools/apksigner" sign --ks "$key" --ks-type PKCS12 --ks-key-alias relay \
+            --ks-pass env:RELAY_SIGNING_PASSWORD --key-pass env:RELAY_SIGNING_PASSWORD \
+            --v4-signing-enabled false --out "$release_apk" "$keydir/aligned.apk"
+          unset RELAY_SIGNING_PASSWORD
+          verification=$("$tools/apksigner" verify --verbose --print-certs "$release_apk")
+          actual=$(sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([0-9A-Fa-f]+)$/\1/p' <<< "$verification")
+          if [[ "${actual,,}" != "$expected" ]]; then
+            echo "::error::Signed APK does not contain exactly the expected Relay signer. Nothing was published."
+            exit 1
+          fi
+          "$tools/zipalign" -c -P 16 4 "$release_apk"
+          badging=$("$tools/aapt" dump badging "$release_apk")
+          manifest=$(sed -n '/^package: /p' <<< "$badging")
+          actual_package=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<< "$manifest")
+          actual_code=$(sed -n "s/^package: .*versionCode='\([^']*\)'.*/\1/p" <<< "$manifest")
+          actual_version=$(sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p" <<< "$manifest")
+          [[ "$actual_package" == app.relay && "$actual_code" == "$VERSION_CODE" && "$actual_version" == "$VERSION" ]]
+          if grep -q '^application-debuggable' <<< "$badging"; then
+            echo "::error::Debuggable APKs cannot be published."
+            exit 1
+          fi
+          cp -- unsigned/release-notes.md signed/release-notes.md
+          cd signed
+          apk="Relay-$VERSION.apk"
+          sha256sum -- "$apk" > "$apk.sha256"
+          read -r digest _ < "$apk.sha256"
+          printf 'sha256=%s\nartifact=relay-signed-%s-%s\n' \
+            "$digest" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.sign.outputs.artifact }}
+          path: signed/
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    name: Publish verified APK to GitHub Releases
+    needs: [build, sign]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.sign.outputs.artifact }}
+          path: signed
+      - name: Create the tag and release once
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: '1'
+          VERSION: ${{ needs.build.outputs.version }}
+          APK_SHA256: ${{ needs.sign.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$APK_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          tag="v$VERSION"
+          cd signed
+          file="Relay-$VERSION.apk"
+          test -s release-notes.md
+          read -r actual _ < <(sha256sum -- "$file")
+          [[ "$actual" == "$APK_SHA256" ]]
+          [[ "$(cat -- "$file.sha256")" == "$APK_SHA256  $file" ]]
+
+          # Confirm there is no existing release. A timeout/403 is not equivalent to 404.
+          response=$(gh api --include "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>&1) && {
+            echo "::error::Release $tag already exists. Nothing was overwritten."
+            exit 1
+          }
+          status=$(awk '$1 ~ /^HTTP\/[0-9.]+$/ {print $2; exit}' <<< "$response")
+          if [[ "$status" != 404 ]]; then
+            echo "::error::Could not confirm that release $tag is absent."
+            exit 1
+          fi
+
+          # Atomic create, never force/reset/reuse a tag, even after a partial failed run.
+          gh api --silent -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f "ref=refs/tags/$tag" -f "sha=$GITHUB_SHA"
+          gh release create "$tag" --verify-tag --repo "$GITHUB_REPOSITORY" \
+            --title "Relay $VERSION" --notes-file release-notes.md \
+            "$file" "$file.sha256"

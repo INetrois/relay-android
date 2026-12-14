@@ -1,11 +1,6 @@
-name: Build Relay
+name: Relay CI (debug artifact)
 on:
   workflow_dispatch:
-    inputs:
-      publish_preview:
-        description: Publish the preview for the version in this build if it does not already exist
-        type: boolean
-        default: false
   push:
     branches: [main]
   pull_request:
@@ -42,7 +37,7 @@ jobs:
           (set +o pipefail; yes | "$sdk" --sdk_root="$ANDROID_HOME" --licenses >/dev/null)
           "$sdk" --sdk_root="$ANDROID_HOME" 'platforms;android-37.0' 'build-tools;36.0.0'
       - name: Build and test
-        run: ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest
+        run: ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest :app:assembleRelease
       - name: Collect APK and checksum
         id: apk
         shell: bash
@@ -62,35 +57,3 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 14
-  preview-release:
-    needs: android
-    if: >-
-      ${{ github.ref == 'refs/heads/main' &&
-          github.event_name == 'workflow_dispatch' && inputs.publish_preview }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    concurrency: relay-preview-release
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: Relay-Android-debug
-          path: dist
-      - name: Publish requested preview
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.android.outputs.version }}
-        shell: bash
-        run: |
-          [[ "$VERSION" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
-          cd dist
-          file="Relay-$VERSION-debug.apk"
-          sha256sum -c "$file.sha256"
-          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Preview already exists; nothing overwritten."
-          else
-            gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-              --prerelease --title "Relay $VERSION · Preview" \
-              --notes "Тестова debug-збірка для Android 8+. Збірки з іншим підписом не встановлюються поверх цієї." \
-              "$file" "$file.sha256"
-          fi
