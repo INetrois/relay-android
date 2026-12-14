@@ -41,6 +41,7 @@ data class PreparedApk(
     val signerCheck: InstalledSignerCheck,
     val versionCode: Long,
     val versionName: String?,
+    internal val archiveFile: File,
 )
 
 class ApkPreparationException(message: String, cause: Throwable? = null) : IOException(message, cause)
@@ -100,7 +101,7 @@ class ApkInstaller(context: Context) {
             intent.component = handler
             @Suppress("DEPRECATION")
             val versionCode = if (Build.VERSION.SDK_INT >= 28) archive.longVersionCode else archive.versionCode.toLong()
-            val prepared = PreparedApk(packageName, intent, unknownSourcesSettings(), check, versionCode, archive.versionName)
+            val prepared = PreparedApk(packageName, intent, unknownSourcesSettings(), check, versionCode, archive.versionName, apk)
             ready = true
             prepared
         } catch (e: ApkPreparationException) {

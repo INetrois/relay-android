@@ -12,6 +12,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -29,8 +30,9 @@ import app.relay.data.RepoIcons
 @Composable
 fun RepoArtwork(repo: Repo, modifier: Modifier = Modifier, packageName: String? = null) {
     val context = LocalContext.current.applicationContext
+    val revision by RepoIcons.archiveRevision.collectAsState()
     val bitmap by key(repo.ref, packageName, context) {
-        produceState<Bitmap?>(null) { value = RepoIcons.load(context, repo.ref, packageName) }
+        produceState<Bitmap?>(null, revision) { value = RepoIcons.load(context, repo.ref, packageName) }
     }
     val artwork = remember(bitmap) { bitmap?.asImageBitmap() }
     val palette = MaterialTheme.colorScheme

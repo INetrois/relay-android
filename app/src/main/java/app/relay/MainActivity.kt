@@ -28,6 +28,7 @@ import app.relay.data.exactSearchRef
 import app.relay.data.ObtainiumImporter
 import app.relay.data.Repo
 import app.relay.data.RepoRef
+import app.relay.data.RepoIcons
 import app.relay.data.Source
 import app.relay.install.ApkInstaller
 import app.relay.install.ApkRequest
@@ -424,6 +425,7 @@ class MainActivity : ComponentActivity() {
                 installAllowed = installer.unknownSourcesSettings() == null
                 staged = Staged(repo, release.tag, apk, asset.name)
                 state = state.copy(message = null)
+                RepoIcons.rememberDownloaded(this@MainActivity, repo.ref, apk.archiveFile, apk.packageName)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { say(format(e)) }
             finally { downloading = false }

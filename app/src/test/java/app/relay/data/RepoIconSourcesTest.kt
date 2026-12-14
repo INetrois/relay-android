@@ -55,4 +55,13 @@ class RepoIconSourcesTest {
         assertTrue(RepoIconSources.isRaster(byteArrayOf(0x89.toByte(),0x50,0x4e,0x47,13,10,26,10,0,0,0,0)))
         assertTrue(RepoIconSources.isRaster("RIFF1234WEBP".toByteArray()))
     }
+    @Test
+    fun apkIconCacheKeyIsPortableAndDoesNotMixRepositories() {
+        fun file(source: Source, path: String) = RepoIconSources.archiveFilename(RepoRef(source, path))
+        val relay = file(Source.GITHUB, "INetrois/relay-android")
+        org.junit.Assert.assertTrue(Regex("[0-9a-f]{64}\\.png").matches(relay))
+        org.junit.Assert.assertEquals(relay, file(Source.GITHUB, "inetrois/Relay-Android"))
+        org.junit.Assert.assertNotEquals(relay, file(Source.GITHUB, "Other/relay-android"))
+        org.junit.Assert.assertNotEquals(relay, file(Source.GITLAB, "INetrois/relay-android"))
+    }
 }

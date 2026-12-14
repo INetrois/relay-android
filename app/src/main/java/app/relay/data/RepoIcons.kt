@@ -8,6 +8,10 @@ import android.util.LruCache
 import androidx.core.graphics.drawable.toBitmap
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.net.URI
 import java.util.Locale
 import javax.net.ssl.HttpsURLConnection
@@ -15,6 +19,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -51,6 +58,14 @@ internal object RepoIconSources {
         ),
     )
     private const val FDROID_CLIENT = "org.fdroid.fdroid/en-US/icon_0slNR8J9edqDZDoyWABFZrqQONU9EyiNVwM6B3Jui_Q=.png"
+
+    fun identity(ref: RepoRef) = ref.source.name + ":" +
+        if (ref.source == Source.GITHUB) ref.path.lowercase(Locale.ROOT) else ref.path
+
+    fun archiveFilename(ref: RepoRef): String {
+        val hash = MessageDigest.getInstance("SHA-256").digest(identity(ref).toByteArray(Charsets.UTF_8))
+        return hash.joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') } + ".png"
+    }
 
     fun candidates(ref: RepoRef): List<URI> {
         val key = ref.path.lowercase(Locale.ROOT)
@@ -104,7 +119,7 @@ internal object RepoIconSources {
     }
 }
 
-/** Lazy sized icons; no APK read/download and no package inventory. */
+/** Lazy icons. List rendering never downloads an APK or enumerates installed packages. */
 internal object RepoIcons {
     private const val MAX_BYTES = 384 * 1024
     private const val MAX_SIDE = 2048
@@ -119,13 +134,87 @@ internal object RepoIcons {
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
     }
     private val missing = LruCache<String, Long>(160)
+    private val archiveWrites = Mutex()
+    private val changes = MutableStateFlow(0L)
+    val archiveRevision = changes.asStateFlow()
+
+    /** A local fallback from the already-validated APK; never affects installation success. */
+    @Suppress("DEPRECATION")
+    suspend fun rememberDownloaded(context: Context, ref: RepoRef, apk: File, expectedPackage: String) =
+        withContext(Dispatchers.IO) {
+            try {
+                val app = context.applicationContext
+                // Only the private archive handed back by the verified download flow.
+                val downloads = File(app.cacheDir, "relay-apks").canonicalFile
+                val archive = apk.canonicalFile
+                if (archive.parentFile != downloads || !archive.isFile || !archive.name.endsWith(".apk")) return@withContext
+                if (positive.get(remoteKey(ref)) != null) return@withContext
+
+                val pm = app.packageManager
+                val info = pm.getPackageArchiveInfo(archive.path, 0) ?: return@withContext
+                if (info.packageName != expectedPackage) return@withContext
+                val application = info.applicationInfo ?: return@withContext
+                if (application.icon == 0) return@withContext
+                application.sourceDir = archive.path
+                application.publicSourceDir = archive.path
+                val drawable = application.loadIcon(pm)
+                if (drawable.constantState != null &&
+                    drawable.constantState == pm.defaultActivityIcon.constantState) return@withContext
+                val bitmap = drawable.toBitmap(ICON_SIDE, ICON_SIDE, Bitmap.Config.ARGB_8888)
+                currentCoroutineContext().ensureActive()
+                archiveWrites.withLock {
+                    val target = archiveIconFile(app, ref)
+                    val dir = target.parentFile ?: return@withLock
+                    if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) return@withLock
+                    val tmp = File.createTempFile("relay-icon-", ".tmp", dir)
+                    try {
+                        val saved = tmp.outputStream().buffered().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                        if (!saved || tmp.length() !in 1L..MAX_BYTES.toLong()) return@withLock
+                        Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                        positive.put(archiveKey(ref), bitmap)
+                        changes.update { it + 1 }
+                        dir.listFiles()?.asSequence()?.filter { CACHED_ICON_NAME.matches(it.name) }
+                            ?.sortedByDescending { it.lastModified() }?.drop(60)?.forEach { it.delete() }
+                    } finally {
+                        tmp.delete()
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: IOException) {
+                // Artwork failure never interrupts an explicitly requested installation.
+            } catch (_: RuntimeException) {
+                // Missing or malformed resources are optional artwork.
+            } catch (_: OutOfMemoryError) {
+                // A malformed or unusually large icon should not fail the download.
+            }
+        }
+
+    private val CACHED_ICON_NAME = Regex("[0-9a-f]{64}\\.png")
+    private fun remoteKey(ref: RepoRef) = "repo:" + RepoIconSources.identity(ref)
+    private fun archiveKey(ref: RepoRef) = "apk:" + RepoIconSources.identity(ref)
+
+    private fun archiveIconFile(context: Context, ref: RepoRef): File =
+        File(File(context.cacheDir, "relay-archive-icons"), RepoIconSources.archiveFilename(ref))
+
+    private fun cachedArchive(context: Context, ref: RepoRef): Bitmap? {
+        val key = archiveKey(ref)
+        positive.get(key)?.let { return it }
+        return runCatching {
+            val file = archiveIconFile(context, ref)
+            if (file.isFile && file.length() in 1L..MAX_BYTES.toLong())
+                BitmapFactory.decodeFile(file.path)?.also { positive.put(key, it) }
+            else null
+        }.getOrNull()
+    }
+
 
     suspend fun load(context: Context, ref: RepoRef, packageName: String?): Bitmap? =
         withContext(Dispatchers.IO) {
             installed(context.applicationContext, packageName)?.let { return@withContext it }
-            val repoKey = "repo:" + ref.source.name + ":" +
-                if (ref.source == Source.GITHUB) ref.path.lowercase(Locale.ROOT) else ref.path
+            val repoKey = remoteKey(ref)
             positive.get(repoKey)?.let { return@withContext it }
+            cachedArchive(context, ref)?.let { return@withContext it }
             if (missStillFresh(repoKey)) return@withContext null
             val lane = lanes[(repoKey.hashCode() and Int.MAX_VALUE) % lanes.size]
             lane.withLock {
