@@ -4,7 +4,7 @@
 
 ## Один раз: створити чи підключити ключ
 
-На своєму Linux ПК потрібні JDK (`keytool`) і GitHub CLI. Увійди через `gh auth login --hostname github.com`, потім із кореня репозиторію виконай:
+На своєму Linux ПК потрібні OpenSSL і GitHub CLI. Встановлювати JDK локально не потрібно. Увійди через `gh auth login --hostname github.com`, потім із кореня репозиторію виконай:
 
 ```sh
 ./scripts/setup-release-signing.sh
