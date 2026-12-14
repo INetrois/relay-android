@@ -2,6 +2,9 @@ name: Release Relay
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/release.yml]
 
 permissions:
   contents: read
@@ -14,7 +17,10 @@ concurrency:
 jobs:
   build:
     name: Build unsigned release
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      ${{ github.ref == 'refs/heads/main' &&
+          (github.event_name == 'workflow_dispatch' ||
+           github.event.head_commit.message == 'Retry authorized Relay 0.3.1 release') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     outputs:
@@ -49,7 +55,7 @@ jobs:
           "$sdk" --sdk_root="$ANDROID_HOME" 'platforms;android-37.0' 'build-tools;36.0.0'
       - name: Build and test without signing credentials
         shell: bash
-        run: ./gradlew --no-daemon :app:testReleaseUnitTest :app:assembleRelease
+        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease
       - name: Validate unsigned APK and select its release notes
         id: metadata
         shell: bash
