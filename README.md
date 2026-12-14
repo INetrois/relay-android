@@ -16,7 +16,7 @@ Relay допомагає знаходити Android-застосунки в пу
 
 ## Збірка
 
-Потрібні JDK 21, Android SDK Platform 36 і Build Tools 35.0.0. Відкрий каталог в Android Studio або запусти:
+Потрібні JDK 21, Android SDK Platform 37.0 і Build Tools 36.0.0. Відкрий каталог в Android Studio або запусти:
 
 ```sh
 ./gradlew :app:assembleDebug :app:testDebugUnitTest

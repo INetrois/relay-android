@@ -1,28 +1,85 @@
 name: Build Relay
 on:
   workflow_dispatch:
+    inputs:
+      publish_preview:
+        description: Publish the v0.1.0 preview if it does not already exist
+        type: boolean
+        default: false
   push:
     branches: [main]
-    paths: [.github/workflows/android.yml]
+  pull_request:
+    branches: [main]
 permissions:
   contents: read
 jobs:
   android:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
-      - name: Android SDK
-        run: sdkmanager 'platforms;android-36' 'build-tools;35.0.0'
+      - name: Set up Android SDK
+        shell: bash
+        run: |
+          export ANDROID_HOME="$RUNNER_TEMP/relay-sdk"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          curl --fail --silent --show-error --location --retry 2 \
+            'https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip' \
+            -o "$RUNNER_TEMP/android-clt.zip"
+          echo "004febf4fc1c08a429c3a8bb9811ce5b48c69652  $RUNNER_TEMP/android-clt.zip" | sha1sum -c
+          unzip -q "$RUNNER_TEMP/android-clt.zip" -d "$RUNNER_TEMP/relay-clt"
+          mv "$RUNNER_TEMP/relay-clt/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          (set +o pipefail; yes | "$sdk" --sdk_root="$ANDROID_HOME" --licenses >/dev/null)
+          "$sdk" --sdk_root="$ANDROID_HOME" 'platforms;android-37.0' 'build-tools;36.0.0'
       - name: Build and test
         run: ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest
+      - name: Collect APK and checksum
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/Relay-0.1.0-debug.apk
+          cd dist
+          sha256sum Relay-0.1.0-debug.apk > Relay-0.1.0-debug.apk.sha256
       - uses: actions/upload-artifact@v4
         with:
-          name: Relay-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: Relay-Android-debug
+          path: dist/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 14
+  preview-release:
+    needs: android
+    if: >-
+      ${{ github.ref == 'refs/heads/main' &&
+          ((github.event_name == 'workflow_dispatch' && inputs.publish_preview) ||
+           (github.event_name == 'push' && github.event.head_commit.message == 'Set up Relay Android builds and v0.1.0 preview')) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: relay-v0-1-0-release
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Relay-Android-debug
+          path: dist
+      - name: Publish the first preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          cd dist
+          sha256sum -c Relay-0.1.0-debug.apk.sha256
+          if gh release view v0.1.0 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Preview already exists; nothing overwritten."
+          else
+            gh release create v0.1.0 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --prerelease --title "Relay 0.1.0 · Preview" \
+              --notes "Тестова debug-збірка для Android 8+. Пошук GitHub/GitLab, завантаження APK, оновлення й імпорт Obtainium. Збірки з іншим підписом не встановлюються поверх цієї." \
+              Relay-0.1.0-debug.apk Relay-0.1.0-debug.apk.sha256
+          fi
